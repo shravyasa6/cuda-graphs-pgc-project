@@ -2,96 +2,120 @@
 #include <stdio.h>
 #include <cuda_runtime.h>
 #include <chrono>
-#include <algorithm>
-#include <cmath>
 
 #define N 256
-#define REPEATS 10
-#define WARMUP 20
-#define ITERATIONS 1000
+#define ITERATIONS 5000
 
-#define CUDA_CHECK(call) do { \
-    cudaError_t e = (call); \
-    if (e != cudaSuccess) { \
-        printf("CUDA ERROR: %s\n", cudaGetErrorString(e)); \
-        return 1; \
-    } \
+#define CUDA_CHECK(call)                                      \
+do {                                                          \
+    cudaError_t error = (call);                               \
+    if (error != cudaSuccess) {                               \
+        printf("CUDA Error: %s\n",                            \
+               cudaGetErrorString(error));                    \
+        return 1;                                             \
+    }                                                         \
 } while (0)
 
-__global__ void kernel1(int *data) {
+// Four small GPU operations
+__global__ void kernel1(int *data)
+{
     int i = threadIdx.x;
     if (i < N) data[i] += 1;
 }
 
-__global__ void kernel2(int *data) {
+__global__ void kernel2(int *data)
+{
     int i = threadIdx.x;
     if (i < N) data[i] += 2;
 }
 
-__global__ void kernel3(int *data) {
+__global__ void kernel3(int *data)
+{
     int i = threadIdx.x;
     if (i < N) data[i] += 3;
 }
 
-__global__ void kernel4(int *data) {
+__global__ void kernel4(int *data)
+{
     int i = threadIdx.x;
     if (i < N) data[i] += 4;
 }
 
-void runNormal(int *data, cudaStream_t stream) {
+// Execute four operations using normal CUDA launches
+void runNormal(int *data, cudaStream_t stream)
+{
     kernel1<<<1, N, 0, stream>>>(data);
     kernel2<<<1, N, 0, stream>>>(data);
     kernel3<<<1, N, 0, stream>>>(data);
     kernel4<<<1, N, 0, stream>>>(data);
 }
 
-double average(double a[], int n) {
-    double sum = 0;
-    for (int i = 0; i < n; i++) sum += a[i];
-    return sum / n;
-}
-
-double median(double a[], int n) {
-    double temp[REPEATS];
-    for (int i = 0; i < n; i++) temp[i] = a[i];
-
-    std::sort(temp, temp + n);
-
-    if (n % 2 == 0)
-        return (temp[n/2 - 1] + temp[n/2]) / 2.0;
-
-    return temp[n/2];
-}
-
-double stddev(double a[], int n) {
-    double avg = average(a, n);
-    double sum = 0;
-
-    for (int i = 0; i < n; i++)
-        sum += (a[i] - avg) * (a[i] - avg);
-
-    return sqrt(sum / (n - 1));
-}
-
-int main() {
+int main()
+{
     int *d_data;
     cudaStream_t stream;
+
     cudaEvent_t start, stop;
-
-    double normal[REPEATS], graph[REPEATS];
-
-    cudaGraph_t cudaGraph;
-    cudaGraphExec_t graphExec;
 
     CUDA_CHECK(cudaMalloc(&d_data, N * sizeof(int)));
     CUDA_CHECK(cudaStreamCreate(&stream));
+
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
 
-    // Prepare graph
-    CUDA_CHECK(cudaMemsetAsync(d_data, 0, N * sizeof(int), stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    // Initialize GPU data
+    CUDA_CHECK(cudaMemset(d_data, 0, N * sizeof(int)));
 
+    // Warm up normal CUDA execution
+    for (int i = 0; i < 100; i++)
+        runNormal(d_data, stream);
+
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaMemset(d_data, 0, N * sizeof(int)));
+
+    // ----------------------------------
+    // METHOD 1: NORMAL CUDA EXECUTION
+    // ----------------------------------
+
+    printf("\n--- NORMAL CUDA EXECUTION ---\n");
+
+    CUDA_CHECK(cudaEventRecord(start, stream));
+
+    auto cpuStart = std::chrono::high_resolution_clock::now();
+
+    for (int i = 0; i < ITERATIONS; i++)
+        runNormal(d_data, stream);
+
+    auto cpuEnd = std::chrono::high_resolution_clock::now();
+
+    CUDA_CHECK(cudaEventRecord(stop, stream));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+
+    float normalGPUTime;
+
+    CUDA_CHECK(cudaEventElapsedTime(
+        &normalGPUTime, start, stop));
+
+    double normalCPUTime =
+        std::chrono::duration<double, std::milli>(
+            cpuEnd - cpuStart).count();
+
+    printf("CPU submission time: %.3f ms\n", normalCPUTime);
+    printf("GPU stream elapsed time: %.3f ms\n", normalGPUTime);
+
+    // ----------------------------------
+    // METHOD 2: CUDA GRAPH EXECUTION
+    // ----------------------------------
+
+    printf("\n--- CUDA GRAPH EXECUTION ---\n");
+
+    // Reset data
+    CUDA_CHECK(cudaMemset(d_data, 0, N * sizeof(int)));
+
+    cudaGraph_t graph;
+    cudaGraphExec_t graphExec;
+
+    // Capture four GPU operations
     CUDA_CHECK(cudaStreamBeginCapture(
         stream, cudaStreamCaptureModeGlobal));
 
@@ -100,140 +124,89 @@ int main() {
     kernel3<<<1, N, 0, stream>>>(d_data);
     kernel4<<<1, N, 0, stream>>>(d_data);
 
-    CUDA_CHECK(cudaStreamEndCapture(stream, &cudaGraph));
-    CUDA_CHECK(cudaGraphInstantiate(&graphExec, cudaGraph, 0));
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
 
-    // Warm up both methods
-    for (int i = 0; i < WARMUP; i++)
-        runNormal(d_data, stream);
+    // Instantiate executable graph
+    CUDA_CHECK(cudaGraphInstantiate(
+        &graphExec, graph, 0));
 
-    for (int i = 0; i < WARMUP; i++)
+    // Warm up graph replay
+    for (int i = 0; i < 100; i++)
         CUDA_CHECK(cudaGraphLaunch(graphExec, stream));
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    printf("\nSTATISTICAL BENCHMARKING\n");
-    printf("Iterations per test: %d\n", ITERATIONS);
-    printf("Number of measured runs: %d\n", REPEATS);
+    // Reset data for fair comparison
+    CUDA_CHECK(cudaMemset(d_data, 0, N * sizeof(int)));
 
-    FILE *file = fopen("../04_Results/statistical_results.csv", "w");
+    CUDA_CHECK(cudaEventRecord(start, stream));
 
-    if (!file) {
-        printf("Could not create CSV file!\n");
-        return 1;
-    }
+    cpuStart = std::chrono::high_resolution_clock::now();
 
-    fprintf(file, "Run,Normal_ms,Graph_ms\n");
+    for (int i = 0; i < ITERATIONS; i++)
+        CUDA_CHECK(cudaGraphLaunch(graphExec, stream));
 
-    for (int r = 0; r < REPEATS; r++) {
+    cpuEnd = std::chrono::high_resolution_clock::now();
 
-        // Normal CUDA
-        CUDA_CHECK(cudaMemsetAsync(
-            d_data, 0, N * sizeof(int), stream));
+    CUDA_CHECK(cudaEventRecord(stop, stream));
+    CUDA_CHECK(cudaEventSynchronize(stop));
 
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+    float graphGPUTime;
 
-        CUDA_CHECK(cudaEventRecord(start, stream));
+    CUDA_CHECK(cudaEventElapsedTime(
+        &graphGPUTime, start, stop));
 
-        auto t1 = std::chrono::steady_clock::now();
+    double graphCPUTime =
+        std::chrono::duration<double, std::milli>(
+            cpuEnd - cpuStart).count();
 
-        for (int i = 0; i < ITERATIONS; i++)
-            runNormal(d_data, stream);
+    printf("CPU submission time: %.3f ms\n", graphCPUTime);
+    printf("GPU stream elapsed time: %.3f ms\n", graphGPUTime);
 
-        auto t2 = std::chrono::steady_clock::now();
+    // ----------------------------------
+    // PERFORMANCE COMPARISON
+    // ----------------------------------
 
-        CUDA_CHECK(cudaEventRecord(stop, stream));
-        CUDA_CHECK(cudaEventSynchronize(stop));
+    printf("\n--- PERFORMANCE COMPARISON ---\n");
 
-        float gpuTime;
-        CUDA_CHECK(cudaEventElapsedTime(&gpuTime, start, stop));
+    printf("Normal CPU submission: %.3f ms\n", normalCPUTime);
+    printf("Graph CPU submission:  %.3f ms\n", graphCPUTime);
 
-        normal[r] = gpuTime;
+    printf("Normal GPU elapsed: %.3f ms\n", normalGPUTime);
+    printf("Graph GPU elapsed:  %.3f ms\n", graphGPUTime);
 
-        // CUDA Graph
-        CUDA_CHECK(cudaMemsetAsync(
-            d_data, 0, N * sizeof(int), stream));
+    printf("CPU submission speedup: %.2fx\n",
+           normalCPUTime / graphCPUTime);
 
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+    printf("GPU elapsed speedup: %.2fx\n",
+           normalGPUTime / graphGPUTime);
 
-        CUDA_CHECK(cudaEventRecord(start, stream));
-
-        auto g1 = std::chrono::steady_clock::now();
-
-        for (int i = 0; i < ITERATIONS; i++)
-            CUDA_CHECK(cudaGraphLaunch(graphExec, stream));
-
-        auto g2 = std::chrono::steady_clock::now();
-
-        CUDA_CHECK(cudaEventRecord(stop, stream));
-        CUDA_CHECK(cudaEventSynchronize(stop));
-
-        CUDA_CHECK(cudaEventElapsedTime(&gpuTime, start, stop));
-
-        graph[r] = gpuTime;
-
-        fprintf(file, "%d,%.6f,%.6f\n",
-                r + 1, normal[r], graph[r]);
-
-        printf("Run %d: Normal %.3f ms | Graph %.3f ms\n",
-               r + 1, normal[r], graph[r]);
-    }
-
-    double avgN = average(normal, REPEATS);
-    double avgG = average(graph, REPEATS);
-
-    double medN = median(normal, REPEATS);
-    double medG = median(graph, REPEATS);
-
-    double sdN = stddev(normal, REPEATS);
-    double sdG = stddev(graph, REPEATS);
-
-    printf("\n--- STATISTICAL SUMMARY ---\n");
-
-    printf("Normal Average: %.3f ms\n", avgN);
-    printf("Graph Average: %.3f ms\n", avgG);
-
-    printf("Normal Median: %.3f ms\n", medN);
-    printf("Graph Median: %.3f ms\n", medG);
-
-    printf("Normal Std Dev: %.3f ms\n", sdN);
-    printf("Graph Std Dev: %.3f ms\n", sdG);
-
-    printf("Average Speedup: %.2fx\n", avgN / avgG);
-    printf("Median Speedup: %.2fx\n", medN / medG);
-
-    fprintf(file, "\nStatistic,Normal_ms,Graph_ms\n");
-    fprintf(file, "Average,%.6f,%.6f\n", avgN, avgG);
-    fprintf(file, "Median,%.6f,%.6f\n", medN, medG);
-    fprintf(file, "StdDev,%.6f,%.6f\n", sdN, sdG);
-
-    fclose(file);
-
-    // Correctness check: one graph replay after reset
-    CUDA_CHECK(cudaMemsetAsync(
-        d_data, 0, N * sizeof(int), stream));
-
-    CUDA_CHECK(cudaGraphLaunch(graphExec, stream));
-
+    // Verify final output
     int result[N];
 
-    CUDA_CHECK(cudaMemcpyAsync(
+    CUDA_CHECK(cudaMemcpy(
         result, d_data, N * sizeof(int),
-        cudaMemcpyDeviceToHost, stream));
+        cudaMemcpyDeviceToHost));
 
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    printf("\n--- CORRECTNESS CHECK ---\n");
 
-    printf("\nExpected output: 10\n");
-    printf("Actual output: %d\n", result[0]);
+    printf("Expected value: %d\n", ITERATIONS * 10);
+    printf("Actual value:   %d\n", result[0]);
 
-    printf("CSV saved successfully!\n");
+    if (result[0] == ITERATIONS * 10)
+        printf("OUTPUT VERIFIED SUCCESSFULLY!\n");
+    else
+        printf("OUTPUT VERIFICATION FAILED!\n");
 
-    cudaGraphExecDestroy(graphExec);
-    cudaGraphDestroy(cudaGraph);
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    cudaStreamDestroy(stream);
-    cudaFree(d_data);
+    // Cleanup
+    CUDA_CHECK(cudaGraphExecDestroy(graphExec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(stop));
+
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    CUDA_CHECK(cudaFree(d_data));
 
     return 0;
 }
