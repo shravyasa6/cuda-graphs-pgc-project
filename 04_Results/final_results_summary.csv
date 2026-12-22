@@ -1,0 +1,3 @@
+Experiment,Normal_CUDA_ms,CUDA_Graph_ms,Speedup
+Statistical Benchmark,33.7248806,8.2861952,4.070007981467779
+AI Inference Stream,132.313,101.091,1.3088504416812574

@@ -1,0 +1,11 @@
+Metric,Value
+Iterations,2000
+Normal_Stream_ms,132.313
+Graph_Stream_ms,101.091
+Normal_CPU_Submission_ms,100.13
+Graph_CPU_Submission_ms,60.8674
+Capture_ms,0.949
+Instantiate_ms,0.11
+Stream_Speedup,1.30885
+CPU_Speedup,1.64506
+Max_Output_Difference,0
